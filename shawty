@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+readonly repo_dir
+readonly state_dir="$HOME/.local/share/shawty"
+readonly unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+export ANDROID_HOME="$state_dir/sdk"
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+export ANDROID_USER_HOME="$state_dir/android"
+export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+
+readonly image='system-images;android-35;google_apis_playstore;x86_64'
+readonly tools_archive='commandlinetools-linux-17093898_latest.zip'
+readonly tools_sha256='c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3'
+readonly tools_dir="$ANDROID_HOME/cmdline-tools/24.0"
+readonly emulator="$ANDROID_HOME/emulator/emulator"
+readonly app='ch.sbb.mobile.android.b2c'
+readonly play_store='com.android.vending'
+readonly -a adb=("$ANDROID_HOME/platform-tools/adb" -L tcp:127.0.0.1:5038 -s emulator-5580)
+
+usage() {
+    cat <<'EOF'
+Usage: ./shawty setup [--accept-sdk-licenses] [APK ...]
+       ./shawty install APK [APK ...]
+       ./shawty store
+       ./shawty status
+
+setup    Provision and boot Android. Install supplied APKs or open Google Play.
+install  Install a standalone SBB Mobile APK or a complete set of split APKs.
+store    Open SBB Mobile's Google Play listing on the running VM.
+status   Check that Android has booted and SBB Mobile is installed.
+EOF
+}
+
+die() {
+    printf 'shawty: %s\n' "$*" >&2
+    exit 1
+}
+
+lock_state() {
+    mkdir -p -- "$state_dir"
+    exec 9>"$state_dir/setup.lock"
+    flock -n 9 || die 'Another Shawty setup or install is running.'
+}
+
+check_host() {
+    [[ $(uname -sm) == 'Linux x86_64' ]] || die 'Shawty requires x86-64 Linux.'
+    (( EUID != 0 )) || die 'Run setup as the Linux user who will own the VM.'
+    [[ -c /dev/kvm ]] || die '/dev/kvm is missing. Enable KVM on the host or expose nested virtualization.'
+    [[ -r /dev/kvm && -w /dev/kvm ]] || die 'This user needs read/write access to /dev/kvm. Check kvm group membership and log in again.'
+
+    local program
+    for program in curl unzip java sha256sum flock systemctl timeout; do
+        command -v "$program" >/dev/null || die "Missing $program. See the host prerequisites in README.md."
+    done
+    systemctl --user show-environment >/dev/null || die 'The systemd user manager is unavailable. Log in as the VM user.'
+}
+
+install_command_line_tools() (
+    local staging
+    staging=$(mktemp -d "$state_dir/.sdk-tools.XXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    curl -fL --retry 3 --connect-timeout 15 \
+        "https://dl.google.com/android/repository/$tools_archive" -o "$staging/$tools_archive"
+    (cd -- "$staging" && printf '%s  %s\n' "$tools_sha256" "$tools_archive" | sha256sum --check -)
+    unzip -q "$staging/$tools_archive" -d "$staging"
+    mkdir -p -- "$ANDROID_HOME/cmdline-tools"
+    mv -T -- "$staging/cmdline-tools" "$tools_dir"
+)
+
+install_sdk() {
+    local accept_licenses=$1
+    mkdir -p -- "$ANDROID_AVD_HOME"
+    if [[ ! -x $tools_dir/bin/sdkmanager ]]; then
+        install_command_line_tools
+    fi
+    if [[ ! -x $emulator || ! -x ${adb[0]} || ! -f $ANDROID_HOME/system-images/android-35/google_apis_playstore/x86_64/package.xml ]]; then
+        if [[ $accept_licenses == true ]]; then
+            "$tools_dir/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses < <(yes)
+        fi
+        "$tools_dir/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --install emulator platform-tools "$image"
+    fi
+    "$emulator" -accel-check
+}
+
+create_avd() {
+    if [[ ! -f $ANDROID_AVD_HOME/shawty.ini ]]; then
+        printf 'no\n' | "$tools_dir/bin/avdmanager" create avd --name shawty --package "$image" --device pixel_6
+    fi
+    [[ -f $ANDROID_AVD_HOME/shawty.avd/config.ini ]] || die "Cannot find the AVD configuration in $ANDROID_AVD_HOME/shawty.avd. Check the AVD before rerunning setup."
+}
+
+package_installed() {
+    local result
+    result=$(timeout 5 "${adb[@]}" shell pm path --user 0 "$1" 2>/dev/null) && [[ $result == package:* ]]
+}
+
+android_ready() {
+    local name boot
+    name=$(timeout 5 "${adb[@]}" emu avd name 2>/dev/null) || return 1
+    name=${name//$'\r'/}
+    [[ ${name%%$'\n'*} == shawty ]] || return 1
+    boot=$(timeout 5 "${adb[@]}" shell getprop sys.boot_completed 2>/dev/null) || return 1
+    [[ ${boot//$'\r'/} == 1 ]] && package_installed android
+}
+
+check_service() {
+    systemctl --user is-active --quiet shawty.service || die 'The VM is stopped. Run ./shawty setup or check journalctl --user -u shawty.service.'
+    systemctl --user is-active --quiet shawty-adb.service || die 'ADB is stopped. Check journalctl --user -u shawty-adb.service.'
+}
+
+wait_for_android() {
+    local boot_timeout=$1
+    local deadline=$((SECONDS + boot_timeout))
+    printf 'Waiting for Android to finish booting...\n'
+    until android_ready; do
+        (( SECONDS < deadline )) || die 'Android did not finish booting. Check journalctl --user -u shawty.service -u shawty-adb.service.'
+        sleep 2
+    done
+    printf 'Android is ready.\n'
+}
+
+open_store() {
+    local result
+    package_installed "$play_store" || die 'Google Play Store is missing from the guest.'
+    result=$(timeout 30 "${adb[@]}" shell am start -W -a android.intent.action.VIEW \
+        -d "market://details?id=$app" -p "$play_store")
+    [[ $result == *'Status: ok'* ]] || die "Could not open Google Play. $result"
+    printf 'Opened SBB Mobile in Google Play. Sign in and tap Install, then run ./shawty status.\n'
+}
+
+check_apk_paths() {
+    local apk
+    for apk in "$@"; do
+        [[ $apk == *.apk && -f $apk && -r $apk ]] || die "Expected a readable .apk file: $apk"
+    done
+}
+
+install_app() {
+    local apk package
+    local -a files=()
+    for apk in "$@"; do
+        [[ $apk == /* ]] || apk="$PWD/$apk"
+        package=$("$tools_dir/bin/apkanalyzer" manifest application-id "$apk") || die "Could not read the APK manifest: $apk"
+        [[ $package == "$app" ]] || die "$apk contains $package. Expected $app."
+        files+=("$apk")
+    done
+    if (( ${#files[@]} == 1 )); then
+        "${adb[@]}" install -r "${files[@]}"
+    else
+        "${adb[@]}" install-multiple -r "${files[@]}"
+    fi
+    package_installed "$app" || die 'Android did not report SBB Mobile as installed.'
+    printf 'SBB Mobile is installed.\n'
+}
+
+setup() {
+    local accept_licenses=false
+    local boot_timeout=${SHAWTY_BOOT_TIMEOUT:-300}
+    [[ $boot_timeout =~ ^[1-9][0-9]{0,4}$ ]] || die 'SHAWTY_BOOT_TIMEOUT must be a positive integer in seconds.'
+    if [[ ${1:-} == --accept-sdk-licenses ]]; then
+        accept_licenses=true
+        shift
+    fi
+
+    check_apk_paths "$@"
+    check_host
+    lock_state
+    install_sdk "$accept_licenses"
+    create_avd
+    install -D -m 644 "$repo_dir/systemd/shawty-adb.service" "$unit_dir/shawty-adb.service"
+    install -D -m 644 "$repo_dir/systemd/shawty.service" "$unit_dir/shawty.service"
+    systemctl --user daemon-reload
+    systemctl --user enable --now shawty.service
+    check_service
+    wait_for_android "$boot_timeout"
+
+    if (( $# )); then
+        install_app "$@"
+    elif package_installed "$app"; then
+        printf 'SBB Mobile is installed.\n'
+    else
+        open_store
+    fi
+}
+
+command=${1:-help}
+if (( $# )); then shift; fi
+case "$command" in
+    setup) setup "$@" ;;
+    install)
+        (( $# )) || die 'Usage: ./shawty install APK [APK ...]'
+        check_apk_paths "$@"
+        check_service
+        lock_state
+        android_ready || die 'Android is still booting or the Shawty device is unavailable.'
+        install_app "$@"
+        ;;
+    status|store)
+        (( $# == 0 )) || die "Usage: ./shawty $command"
+        check_service
+        android_ready || die 'Android is still booting or the Shawty device is unavailable.'
+        if [[ $command == store ]]; then
+            open_store
+        else
+            printf 'Android is ready.\n'
+            package_installed "$app" || die 'SBB Mobile is pending installation. Run ./shawty store to open Google Play.'
+            printf 'SBB Mobile is installed.\n'
+        fi
+        ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

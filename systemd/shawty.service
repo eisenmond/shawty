@@ -1,0 +1,21 @@
+[Unit]
+Description=Shawty Android virtual device
+Requires=shawty-adb.service
+After=shawty-adb.service
+
+[Service]
+Type=exec
+Environment="ANDROID_HOME=%h/.local/share/shawty/sdk"
+Environment="ANDROID_SDK_ROOT=%h/.local/share/shawty/sdk"
+Environment="ANDROID_USER_HOME=%h/.local/share/shawty/android"
+Environment="ANDROID_EMULATOR_HOME=%h/.local/share/shawty/android"
+Environment="ANDROID_AVD_HOME=%h/.local/share/shawty/android/avd"
+Environment=ANDROID_ADB_SERVER_PORT=5038
+ExecStart="%h/.local/share/shawty/sdk/emulator/emulator" -avd shawty -port 5580 -accel on -gpu swiftshader -no-window -no-audio -no-snapshot -memory 4096 -cores 4
+TimeoutStopSec=45s
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+
+[Install]
+WantedBy=default.target

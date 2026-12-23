@@ -1,0 +1,11 @@
+[Unit]
+Description=Shawty Android Debug Bridge
+PartOf=shawty.service
+
+[Service]
+Type=exec
+Environment="ANDROID_USER_HOME=%h/.local/share/shawty/android"
+ExecStart="%h/.local/share/shawty/sdk/platform-tools/adb" -L tcp:5038 nodaemon server
+Restart=on-failure
+RestartSec=5s
+UMask=0077
